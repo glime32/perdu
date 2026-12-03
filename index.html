@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>Appareils perdus</title>
+<style>
+:root{--fond:#000;--carte:#111;--texte:#eee;--doux:#aaa;--violet:#61008A;--clair:#c9a0ff;--rouge:#ff6b6b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--fond);color:var(--texte);font:16px/1.45 system-ui,sans-serif;padding:20px 16px 40px;max-width:540px;margin-inline:auto}
+h1{font-size:22px;margin:0 0 6px}h2{font-size:17px;margin:22px 0 8px}p{color:var(--doux);margin:0 0 14px}
+input[type=password]{width:100%;padding:12px;font-size:17px;background:#151515;color:#fff;border:1px solid var(--violet);border-radius:8px}
+label{display:flex;gap:10px;align-items:flex-start;margin:9px 0;color:#ccc}
+input[type=checkbox]{width:20px;height:20px;accent-color:#9b4dca;flex:none;margin-top:1px}
+button{width:100%;margin-top:12px;padding:14px;font-size:17px;border:0;border-radius:24px;background:var(--violet);color:#fff;cursor:pointer}
+button.sec{background:transparent;border:1px solid var(--violet);color:var(--clair)}
+button:disabled{opacity:.5}
+.etat{margin-top:12px;min-height:1.4em;color:var(--clair)}.faux{color:var(--rouge)}
+.appareils{display:flex;gap:8px;flex-wrap:wrap}.appareils label{background:var(--carte);border-radius:20px;padding:8px 14px;margin:0}
+.pos{background:var(--carte);border-radius:12px;padding:12px 14px;margin:8px 0}.pos b{color:#fff}.pos a{color:var(--clair)}
+details{margin-top:8px}summary{color:var(--clair);cursor:pointer;padding:6px 0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Appareils perdus ?</h1>
+<p>Ton mot de passe secret verrouille ce que tu choisis parmi l'A54, le X3 et le PC, et montre où ils sont. Ton code habituel les déverrouille. Rien n'est jamais effacé.</p>
+
+<form id="entree">
+  <input id="mdp" type="password" autocomplete="off" placeholder="Mot de passe secret" aria-label="Mot de passe secret">
+  <button id="ouvrir" type="submit">Continuer</button>
+  <div id="etatEntree" class="etat" role="status"></div>
+</form>
+
+<div id="panneau" hidden>
+  <h2>Où sont-ils ?</h2>
+  <div id="positions"><p>Rien reçu pour l'instant.</p></div>
+  <button id="ping" class="sec" type="button">Les localiser maintenant</button>
+
+  <h2>Verrouiller</h2>
+  <div class="appareils">
+    <label><input type="checkbox" class="app" value="4096" checked>A54</label>
+    <label><input type="checkbox" class="app" value="8192" checked>X3</label>
+    <label><input type="checkbox" class="app" value="16384" checked>PC</label>
+  </div>
+  <details>
+    <summary>Ce qui se fait sur les tels</summary>
+    <div id="cases"></div>
+  </details>
+  <button id="go" type="button">Verrouiller</button>
+  <button id="fin" class="sec" type="button">C'est retrouvé</button>
+  <div id="etat" class="etat" role="status"></div>
+</div>
+
+<script>
+// mêmes bits que Perdu.java de Rempart (A54 et X3) et perdu.rs du PC
+const CASES = [
+  [1, "« Rester activé » coupé (l'écran se verrouille même en charge)", true],
+  [2, "Volet et réglages rapides refermés", true],
+  [4, "Menu d'extinction refermé", true],
+  [8, "adb coupé (câble et sans fil)", true],
+  [16, "Options développeur cachées", true],
+  [32, "Notifications cachées sur l'écran verrouillé", true],
+  [64, "Sonnerie si la carte SIM est retirée", true],
+  [128, "Sonnerie tout de suite (3 min)", false],
+  [256, "Économie d'énergie (le tel tient plus longtemps)", true],
+  [512, "Sonnerie au 3e code faux", true],
+  [1024, "Écran « Ce téléphone est perdu » avec ton numéro", true],
+  [32768, "Tout allumer pour le localiser : 4G, Wi-Fi, Bluetooth, localisation (sans rien déverrouiller)", true],
+];
+const NOMS = { a54: "A54", x3: "X3", pc: "PC" };
+const $ = (s) => document.querySelector(s);
+const te = new TextEncoder();
+const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+const unhex = (s) => Uint8Array.from(s.match(/../g), (x) => parseInt(x, 16));
+const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+let relais, signer, chiffrer, minuterie;
+
+$("#cases").innerHTML = CASES.map(([b, t, d]) => `<label><input type="checkbox" class="case" value="${b}"${d ? " checked" : ""}>${t}</label>`).join("");
+
+async function hmac(cle, texte) {
+  return crypto.subtle.sign("HMAC", cle, te.encode(texte));
+}
+
+async function cles(mdp, r) {
+  const base = await crypto.subtle.importKey("raw", te.encode(mdp), "PBKDF2", false, ["deriveBits"]);
+  const m = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unhex(r.sel), iterations: r.tours }, base, 256);
+  const km = await crypto.subtle.importKey("raw", m, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const k = await hmac(km, "signer"), kc = await hmac(km, "chiffrer");
+  return [await crypto.subtle.importKey("raw", k, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+          await crypto.subtle.importKey("raw", kc, "AES-GCM", false, ["decrypt"])];
+}
+
+async function lire(iv, data) {
+  return new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unhex(iv) }, chiffrer, b64(data)));
+}
+
+$("#entree").onsubmit = async (e) => {
+  e.preventDefault();
+  const mdp = $("#mdp").value;
+  if (!mdp) return;
+  $("#ouvrir").disabled = true;
+  $("#etatEntree").className = "etat";
+  $("#etatEntree").textContent = "Calcul de la clé (quelques secondes)…";
+  try {
+    const r = await (await fetch("reglage.json", { cache: "no-store" })).json();
+    [signer, chiffrer] = await cles(mdp, r);
+    try {
+      relais = (await lire(r.relais.iv, r.relais.data)).replace(/\/+$/, "");
+    } catch {
+      throw new Error("mot de passe faux");
+    }
+    $("#mdp").value = "";
+    $("#entree").hidden = true;
+    $("#panneau").hidden = false;
+    positions();
+    minuterie = setInterval(positions, 30000);
+  } catch (x) {
+    $("#etatEntree").className = "etat faux";
+    $("#etatEntree").textContent = x.message === "mot de passe faux" ? "Mot de passe faux." : "Pas possible : " + x.message;
+    $("#mdp").value = "";
+  }
+  $("#ouvrir").disabled = false;
+};
+
+function depuis(t) {
+  const m = Math.round((Date.now() - t) / 60000);
+  return m < 1 ? "à l'instant" : m < 60 ? `il y a ${m} min` : m < 1440 ? `il y a ${Math.floor(m / 60)} h ${m % 60}` : `il y a ${Math.floor(m / 1440)} j`;
+}
+
+async function positions() {
+  try {
+    const r = await (await fetch(relais + "/perdu/positions", { cache: "no-store" })).json();
+    const blocs = [];
+    for (const a of Object.keys(NOMS)) {
+      const l = (r[a] || []).slice().reverse();
+      if (!l.length) continue;
+      let p;
+      try {
+        p = JSON.parse(await lire(l[0].iv, l[0].data));
+      } catch {
+        continue;
+      }
+      const lieu = l.length && (await (async () => {
+        for (const x of l) {
+          try {
+            const q = JSON.parse(await lire(x.iv, x.data));
+            if (q.lat != null) return { lat: Number(q.lat), lon: Number(q.lon), prec: Number(q.prec), t: q.t };
+          } catch {}
+        }
+      })());
+      const carte = lieu ? `<a href="https://www.openstreetmap.org/?mlat=${lieu.lat}&mlon=${lieu.lon}#map=17/${lieu.lat}/${lieu.lon}" target="_blank" rel="noopener noreferrer">voir sur la carte</a> (à ${Math.round(lieu.prec || 0)} m près${lieu.t !== p.t ? ", " + depuis(lieu.t) : ""})` : "pas encore de position";
+      const bat = p.bat != null ? ` · batterie ${Number(p.bat)} %${p.charge ? " en charge" : ""}` : "";
+      const res = p.reseau ? ` · ${p.reseau.replace(/[<>&]/g, "")}` : "";
+      blocs.push(`<div class="pos"><b>${NOMS[a]}</b> · vu ${depuis(p.t)}${bat}${res}<br>${carte}</div>`);
+    }
+    $("#positions").innerHTML = blocs.length ? blocs.join("") : "<p>Rien reçu pour l'instant. Les appareils envoient leur position pendant le mode perdu, ou quand tu touches « Les localiser maintenant ».</p>";
+  } catch {
+    $("#positions").innerHTML = "<p>Relais injoignable pour l'instant.</p>";
+  }
+}
+
+async function envoyer(chemin, corps, ok) {
+  $("#etat").className = "etat";
+  $("#etat").textContent = "Envoi…";
+  for (const b of document.querySelectorAll("#panneau button")) b.disabled = true;
+  try {
+    const e = await fetch(relais + chemin, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corps) });
+    const o = await e.json();
+    if (e.ok) $("#etat").textContent = ok;
+    else {
+      $("#etat").className = "etat faux";
+      $("#etat").textContent = e.status === 429 ? "Trop d'essais : réessaie dans " + Math.ceil(o.attendre / 60) + " min." : "Refusé : " + o.erreur + ".";
+    }
+  } catch (x) {
+    $("#etat").className = "etat faux";
+    $("#etat").textContent = "Pas envoyé : " + x.message;
+  }
+  for (const b of document.querySelectorAll("#panneau button")) b.disabled = false;
+}
+
+async function ordre(cases, ok) {
+  const t = Date.now();
+  await envoyer("/perdu", { t, cases, mac: hex(await hmac(signer, `perdu\n${t}\n${cases}`)) }, ok);
+}
+
+$("#go").onclick = () => {
+  const apps = [...document.querySelectorAll(".app:checked")].reduce((a, c) => a | +c.value, 0);
+  if (!apps) {
+    $("#etat").textContent = "Choisis au moins un appareil.";
+    return;
+  }
+  const cases = [...document.querySelectorAll(".case:checked")].reduce((a, c) => a | +c.value, 0) | apps;
+  ordre(cases, "Envoyé. Le PC se verrouille en 1 min, les tels en 15 min au plus (dès qu'ils ont internet).");
+};
+// 2048 : les appareils pas encore verrouillés ne le seront pas, la sonnerie s'arrête
+$("#fin").onclick = () => ordre(2048, "Noté : plus aucun appareil ne se verrouille, la sonnerie s'arrête. Ce qui est déjà verrouillé s'ouvre avec ton code.");
+$("#ping").onclick = async () => {
+  const t = Date.now();
+  await envoyer("/perdu/ping", { t, mac: hex(await hmac(signer, `ping\n${t}`)) },
+    "Demandé. Chaque appareil répond à son prochain relevé (15 min au plus, 5 min en mode perdu).");
+  setTimeout(positions, 5000);
+};
+</script>
+</body>
+</html>
