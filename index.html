@@ -105,7 +105,9 @@ $("#entree").onsubmit = async (e) => {
   $("#etatEntree").className = "etat";
   $("#etatEntree").textContent = "Calcul de la clé (quelques secondes)…";
   try {
-    const r = await (await fetch("reglage.json", { cache: "no-store" })).json();
+    const rep = await fetch("reglage.json", { cache: "no-store" });
+    if (!rep.ok) throw new Error("pas encore réglé (sur le PC : ~/claude-tel/tools/perdu regler)");
+    const r = await rep.json();
     [signer, chiffrer] = await cles(mdp, r);
     try {
       relais = (await lire(r.relais.iv, r.relais.data)).replace(/\/+$/, "");
